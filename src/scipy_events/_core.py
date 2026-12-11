@@ -114,18 +114,33 @@ class EventLoopError(RuntimeError):
     Raised when more than ``max_repeated_changes`` changes happen within a
     few hundred floating point steps of each other, which means the solution
     cannot move past them: a change that recreates its own crossing, a sliding
-    mode, or a Zeno point.
+    mode, or a Zeno point. Also raised (with ``sliding=True``) when an event
+    fires more than ``max_repeated_changes`` times in a row as soon as its
+    condition leaves the solver's error band around zero: after each change the
+    solution turns back across the threshold, so it slides along it.
     """
 
-    def __init__(self, t: float, events: Sequence[int], count: int):
+    def __init__(
+        self, t: float, events: Sequence[int], count: int, *, sliding: bool = False
+    ):
         self.t = t
         self.events = tuple(events)
         self.count = count
-        super().__init__(
-            f"{count} changes happened at t={t!r} without the solution moving past "
-            f"it (last events: {list(self.events)}). The events keep "
-            "re-triggering each other or themselves."
-        )
+        self.sliding = sliding
+        if sliding:
+            message = (
+                f"events {list(self.events)} fired {count} times in a row, each as "
+                "soon as their condition left the solver's error band around zero, "
+                f"up to t={t!r}: after each change the solution turns back across "
+                "the threshold (a sliding mode)."
+            )
+        else:
+            message = (
+                f"{count} changes happened at t={t!r} without the solution moving "
+                f"past it (last events: {list(self.events)}). The events keep "
+                "re-triggering each other or themselves."
+            )
+        super().__init__(message)
 
 
 class SimultaneousChangeError(ValueError):
@@ -172,6 +187,35 @@ class Segment:
     args: tuple
 
 
+@dataclass
+class _Rearm:
+    """Hysteresis for an event that fired while its condition stays near zero.
+
+    Until the condition is more than ``tol`` away from zero at the end of a solver
+    step, values near zero are reported on ``side``, the side it crossed to, so
+    rounding noise around the threshold does not fire it again. ``tol`` is how
+    much the condition can change within the solver tolerances.
+    """
+
+    side: float
+    tol: float
+    t_start: float
+    ode_wrapper: Any
+    armed_at: float = np.inf
+
+    def __call__(self, t: float, g: float) -> float:
+        if t >= self.armed_at:
+            return g
+        if abs(g) > self.tol and t > self.t_start and t == self.ode_wrapper.solver.t:
+            # Only at the end of a step, so that the root search within a step
+            # sees the same function as the step that found the sign change.
+            self.armed_at = t
+            return g
+        if self.side * g > -self.tol:
+            return self.side * max(self.side * g, np.finfo(float).tiny)
+        return g
+
+
 @dataclass(frozen=True)
 class _StartAwareEvent:
     """Disarm an event whose condition is exactly zero where a segment starts.
@@ -185,6 +229,7 @@ class _StartAwareEvent:
 
     event: Event
     t_start: float
+    rearm: _Rearm | None = None
 
     @property
     def terminal(self):
@@ -196,6 +241,8 @@ class _StartAwareEvent:
 
     def __call__(self, t, y, /, *args):
         g = self.event(t, y, *args)
+        if self.rearm is not None:
+            return self.rearm(t, g)
         if t == self.t_start and g == 0 and self.direction != 0:
             return np.copysign(np.finfo(float).tiny, self.direction)
         return g
@@ -282,6 +329,23 @@ def _apply_simultaneous(
                 )
             args_new.append(different[0][1] if different else a)
     return y_new, tuple(args_new)
+
+
+def _condition_tolerance(
+    event: Event, t: float, y: NDArray, args: tuple, solver: Any
+) -> float:
+    """How much the condition can change within the solver tolerances at (t, y)."""
+    y = np.asarray(y, dtype=float)
+    error = np.broadcast_to(
+        np.asarray(solver.atol, dtype=float) + solver.rtol * np.abs(y), y.shape
+    )
+    g = event(t, y, *args)
+    total = 0.0
+    for i in range(y.size):
+        shifted = y.copy()
+        shifted[i] += error[i]
+        total += abs(event(t, shifted, *args) - g)
+    return total
 
 
 def _same_time_tolerance(t: float) -> float:
@@ -412,12 +476,19 @@ def solve_ivp(
         if repeat_count > max_repeated_changes:
             raise EventLoopError(t, fired, repeat_count)
 
+    rearms: dict[int, _Rearm] = {}
+    bounces: dict[int, int] = {}  # firings in a row as soon as an event re-armed
+
     while t0 < t_end:
         if t_eval is not None:
             # we have to restrict current_t_eval to the current t_span
             t_eval = t_eval[np.searchsorted(t_eval, t0) :]
             current_t_eval = t_eval[: np.searchsorted(t_eval, t_next, "right")]
-        segment_events = [_StartAwareEvent(e, t0) for e in remaining_events]
+        rearms = {k: r for k, r in rearms.items() if r.armed_at == np.inf}
+        segment_events = [
+            _StartAwareEvent(e, t0, rearms.get(k))
+            for k, e in enumerate(remaining_events)
+        ]
         r: OdeResult = _solve_ivp(
             fun,
             t_span=(t0, t_next),
@@ -449,7 +520,7 @@ def solve_ivp(
                 )
                 if found is None:
                     break  # not a change event
-                t_stop, y_stop, t_after, y_after, fired = found
+                t_stop, y_stop, t_after, y_after, fired, sides = found
                 fired_positions = [remaining_position[k] for k in fired]
                 y_new, new_args = _apply_simultaneous(
                     [change_by_k[k] for k in fired],
@@ -473,6 +544,30 @@ def solve_ivp(
                     )
                 )
                 check_repeated(t_after, fired_positions)
+                for k in fired:
+                    previous = segment_events[k].rearm
+                    if previous is not None and previous.armed_at >= t_stop:
+                        bounces[k] = bounces.get(k, 0) + 1
+                        if bounces[k] > max_repeated_changes:
+                            raise EventLoopError(
+                                t_stop,
+                                [remaining_position[k]],
+                                bounces[k],
+                                sliding=True,
+                            )
+                    else:
+                        bounces.pop(k, None)
+                    # An event whose condition is still near zero after the change
+                    # waits until it is more than the solver error (tol) away from
+                    # it. A crossing found while waiting is at |g| = tol, hence 2 tol.
+                    e = remaining_events[k]
+                    tol = _condition_tolerance(
+                        e, t_after, y_new, new_args, ode_wrapper.solver
+                    )
+                    if abs(e(t_after, y_new, *new_args)) <= 2 * tol:
+                        rearms[k] = _Rearm(sides[k], tol, t_after, ode_wrapper)
+                    else:
+                        rearms.pop(k, None)
                 if any(change_by_k[k].terminal for k in fired):
                     if t_eval is None:
                         r.t = np.append(r.t, t_after)
@@ -645,9 +740,10 @@ def _handle_change_events(
     """Find the change events that fire at the stop and where to restart.
 
     Returns None if no change event fired. Otherwise returns
-    ``(t_stop, y_stop, t_after, y_after, fired)``, where ``t_after`` is the
-    first time after the stop at which every fired condition is strictly past
-    its crossing, ``y_after`` the state there, and ``fired`` the sorted
+    ``(t_stop, y_stop, t_after, y_after, fired, sides)``, where ``t_after`` is
+    the first time after the stop at which every fired condition is strictly
+    past its crossing (looking at most a relative sqrt(eps) ahead), ``y_after``
+    the state there, ``sides`` the side each fired condition crossed to, and ``fired`` the sorted
     positions of the fired change events, including those whose root ties
     with the stop but that scipy did not report.
     """
@@ -679,11 +775,21 @@ def _handle_change_events(
                 lambda t, y, e=events[k]: e(t, y, *args), sol, t_old, t_step
             )
 
-    def post_time(k: int) -> float:
+    # A condition that stays within rounding of zero after its root (a threshold
+    # at an equilibrium) would push the restart to the end of the step, skipping
+    # everything in between. Look only a little past the root: an event that is
+    # still near zero there waits until it clearly leaves it (see _Rearm).
+    max_gap = np.sqrt(np.finfo(float).eps) * max(abs(t_stop), t_step - t_old)
+    t_limit = min(t_step, t_stop + max_gap)
+
+    def side_of(k: int) -> float:
         side = np.sign(g(k, t_step))
         if side == 0:
             side = -np.sign(g(k, t_old)) or np.sign(events[k].direction)
-        return _first_time_on_side(lambda t: g(k, t), roots[k], t_step, side)
+        return float(side)
+
+    def post_time(k: int) -> float:
+        return _first_time_on_side(lambda t: g(k, t), roots[k], t_limit, side_of(k))
 
     fired = set(recorded)
     while True:
@@ -701,4 +807,5 @@ def _handle_change_events(
         r.y_events[k] = np.vstack(
             [np.asarray(r.y_events[k]).reshape(-1, len(y_stop)), sol(roots[k])]
         )
-    return t_stop, y_stop, t_after, sol(t_after), sorted(fired)
+    sides = {k: side_of(k) for k in fired}
+    return t_stop, y_stop, t_after, sol(t_after), sorted(fired), sides

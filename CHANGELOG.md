@@ -21,6 +21,15 @@
 - `ChangeWhen` events that fire at the same time are all applied, not only the first.
   Each receives the values from before the changes, and two changes that set the same
   value to different results raise `SimultaneousChangeError`.
+- A `ChangeWhen` event whose condition stays near zero after it fires (a threshold
+  at the equilibrium the change leads to) no longer skips the rest of the solver
+  step. The restart time is looked for at most a relative sqrt(eps) after the
+  crossing, and the event waits to fire again until its condition is more than
+  the solver error away from zero at the end of a step. That margin is how much
+  the condition changes when the state moves by `atol + rtol * |y|`.
+- An event that keeps firing as soon as its condition leaves that margin (a sliding
+  mode) raises `EventLoopError` with `sliding=True` after `max_repeated_changes`
+  firings in a row, instead of chattering along the threshold.
 - `y_events` of events in several segments are joined along the first axis.
 - `y_events` of `ChangeAt` events are reported when other events are present.
 

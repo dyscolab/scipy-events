@@ -276,3 +276,73 @@ def test_segments_without_output_points():
     )
     assert result.y.shape == (2, 2)
     np.testing.assert_array_equal(result.t, [0.0, 3.0])
+
+
+@pytest.mark.parametrize("method", ["RK45", "LSODA"])
+def test_condition_resting_at_threshold(method):
+    # After the change, the equilibrium 1 / k = 0.5 is the threshold: the condition
+    # stays within rounding of zero. The event fires once, and no time is skipped.
+    def rhs(t, y, p):
+        return np.array([p[0] - 2 * y[0]])
+
+    def switch_on(t, y, args):
+        (p,) = args
+        p[0] = 1.0
+        return y, (p,)
+
+    t_eval = np.linspace(0, 10, 101)
+    result = solve_ivp(
+        rhs,
+        t_span=(0, 10),
+        y0=[1.0],
+        method=method,
+        t_eval=t_eval,
+        args=(np.array([0.0]),),
+        events=[ChangeWhen(condition=lambda t, y, p: y[0] - 0.5, change=switch_on)],
+    )
+    assert result.status == 0
+    assert len(result.changes) == 1
+    assert np.isin(t_eval, result.t).all()
+    np.testing.assert_allclose(result.y[0, -1], 0.5, rtol=1e-6)
+
+
+def test_fires_again_after_leaving_the_threshold():
+    # Each refill moves the state clearly away from the threshold, so the event
+    # fires at every crossing: x(t) = 2 exp(-(t - t_k)) after each refill.
+    def rhs(t, y):
+        return -y
+
+    def refill(t, y, args):
+        return np.array([2.0]), args
+
+    result = solve_ivp(
+        rhs,
+        t_span=(0, 5),
+        y0=[2.0],
+        rtol=1e-10,
+        atol=1e-12,
+        events=[ChangeWhen(condition=lambda t, y: y[0] - 1, change=refill)],
+    )
+    times = [change.t for change in result.changes]
+    np.testing.assert_allclose(times, np.log(2) * np.arange(1, 8), rtol=1e-8)
+
+
+def test_sliding_mode_error_says_sliding():
+    def rhs(t, y, p):
+        return np.array([-1.0 if p[0] > 0.5 else 1.0])
+
+    def flip(t, y, args):
+        (p,) = args
+        p[0] = 1 - p[0]
+        return y, (p,)
+
+    with pytest.raises(EventLoopError, match="sliding mode") as info:
+        solve_ivp(
+            rhs,
+            t_span=(0, 3),
+            y0=[0.0],
+            args=(np.array([0.0]),),
+            events=[ChangeWhen(condition=lambda t, y, p: y[0] - 1, change=flip)],
+            max_repeated_changes=20,
+        )
+    assert info.value.sliding
