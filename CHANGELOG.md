@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `ChangeWhen(terminal=True)` stops the integration after applying the change.
+- `solve_ivp(after_changes=...)` is called after the changes of one time are applied.
+- The result has `changes`, a list of `ChangeRecord` with the state before and after
+  each change, and `segments`, a list of `Segment` with the `args` used for each part
+  of `t`.
+- `EventLoopError` is raised when more than `max_repeated_changes` (default 100)
+  changes happen at practically the same time, instead of hanging.
+
+### Fixed
+
+- A `ChangeWhen` event no longer fires again for the same crossing. The integration
+  restarts at the first time where the condition is strictly past its crossing,
+  instead of at `nextafter(t)`, and a condition that is exactly zero where the
+  integration restarts is disarmed until it crosses.
+- `ChangeWhen` events that fire at the same time are all applied, not only the first.
+  Each receives the values from before the changes, and two changes that set the same
+  value to different results raise `SimultaneousChangeError`.
+- `y_events` of events in several segments are joined along the first axis.
+- `y_events` of `ChangeAt` events are reported when other events are present.
+
 ## 0.4.4 - 2025-01-31
 
 ### Fixed

@@ -11,6 +11,8 @@ class ChangeWhen:
     condition: Condition
     change: Change
     direction: float = 0.0
+    terminal: bool = False
+    "Whether to stop the integration after applying the change."
 
 
 @dataclass(kw_only=True, frozen=True)

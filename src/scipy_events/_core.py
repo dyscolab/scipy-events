@@ -6,11 +6,18 @@ from typing import Any, Callable, Iterator, Literal, Sequence, cast
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.integrate import solve_ivp as _solve_ivp
-from scipy.integrate._ivp.ivp import BDF, LSODA, METHODS, OdeSolution
+from scipy.integrate._ivp.ivp import (
+    BDF,
+    LSODA,
+    METHODS,
+    OdeSolution,
+    find_active_events,
+    solve_event_equation,
+)
 from scipy.integrate._ivp.ivp import OdeSolver as _OdeSolver
 
 from .change import ChangeAt, ChangeWhen
-from .typing import Condition, OdeResult, OdeSolver
+from .typing import Change, Condition, OdeResult, OdeSolver
 
 
 @dataclass
@@ -101,6 +108,186 @@ class WithSolver:
         return self._ode_wrapper.solver  # type: ignore
 
 
+class EventLoopError(RuntimeError):
+    """Change events kept firing at the same time.
+
+    Raised when more than ``max_repeated_changes`` changes happen within a
+    few hundred floating point steps of each other, which means the solution
+    cannot move past them: a change that recreates its own crossing, a sliding
+    mode, or a Zeno point.
+    """
+
+    def __init__(self, t: float, events: Sequence[int], count: int):
+        self.t = t
+        self.events = tuple(events)
+        self.count = count
+        super().__init__(
+            f"{count} changes happened at t={t!r} without the solution moving past "
+            f"it (last events: {list(self.events)}). The events keep "
+            "re-triggering each other or themselves."
+        )
+
+
+class SimultaneousChangeError(ValueError):
+    """Change events that fire at the same time set one value to different results."""
+
+    def __init__(self, t: float, events: Sequence[int], where: str):
+        self.t = t
+        self.events = tuple(events)
+        super().__init__(
+            f"events {list(self.events)} fire at the same time t={t!r} "
+            f"and change {where} to different values."
+        )
+
+
+@dataclass(frozen=True)
+class ChangeRecord:
+    """A change applied during the integration.
+
+    ``t`` and ``y`` are the time and state where the event happened, before
+    the change. ``t_after`` is the time where the integration restarted, and
+    ``y_after`` and ``args_after`` the state and arguments it restarted with.
+    ``events`` holds the positions, in the ``events`` argument, of the events
+    that were applied together.
+    """
+
+    t: float
+    y: NDArray
+    t_after: float
+    y_after: NDArray
+    args: tuple
+    args_after: tuple
+    events: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Segment:
+    """A part of the solution integrated with the same ``args``.
+
+    ``result.t[start:stop]`` holds its time points.
+    """
+
+    start: int
+    stop: int
+    args: tuple
+
+
+@dataclass(frozen=True)
+class _StartAwareEvent:
+    """Disarm an event whose condition is exactly zero where a segment starts.
+
+    After a change, the integration restarts at ``t_start``. If the condition
+    is exactly zero there, any later movement would look like a crossing.
+    For events with a direction, the value at ``t_start`` is reported as a tiny
+    number on the side the event crosses to, so only a later genuine crossing
+    triggers it.
+    """
+
+    event: Event
+    t_start: float
+
+    @property
+    def terminal(self):
+        return self.event.terminal
+
+    @property
+    def direction(self):
+        return self.event.direction
+
+    def __call__(self, t, y, /, *args):
+        g = self.event(t, y, *args)
+        if t == self.t_start and g == 0 and self.direction != 0:
+            return np.copysign(np.finfo(float).tiny, self.direction)
+        return g
+
+
+def _first_time_on_side(
+    f: Callable[[float], float], lo: float, hi: float, side: float
+) -> float:
+    """Smallest time in [lo, hi] where f has the sign ``side``, by bisection.
+
+    Assumes f(hi) has that sign. Returns ``hi`` if it does not.
+    """
+    if np.sign(f(lo)) == side:
+        return lo
+    if np.sign(f(hi)) != side:
+        return hi
+    while True:
+        mid = lo + (hi - lo) / 2
+        if not lo < mid < hi:
+            return hi
+        if np.sign(f(mid)) == side:
+            hi = mid
+        else:
+            lo = mid
+
+
+def _copy_args(args: tuple) -> tuple:
+    return tuple(a.copy() if isinstance(a, np.ndarray) else a for a in args)
+
+
+def _merge_arrays(
+    t: float, pre: NDArray, outs: Sequence[NDArray], events: Sequence[int], where: str
+) -> NDArray:
+    pre = np.asarray(pre)
+    out = pre.copy()
+    owner = np.full(pre.shape, -1)
+    for j, o in enumerate(outs):
+        o = np.asarray(o)
+        if o.shape != pre.shape:
+            raise ValueError(
+                f"event {events[j]} changed the shape of {where} "
+                f"from {pre.shape} to {o.shape}"
+            )
+        same = (o == pre) | (np.isnan(o) & np.isnan(pre))
+        changed = ~same
+        conflict = changed & (owner >= 0) & (out != o)
+        if np.any(conflict):
+            other = events[owner[conflict].flat[0]]
+            raise SimultaneousChangeError(t, (other, events[j]), where)
+        out[changed] = o[changed]
+        owner[changed] = j
+    return out
+
+
+def _apply_simultaneous(
+    changes: Sequence[ChangeWhen],
+    events: Sequence[int],
+    t: float,
+    y: NDArray,
+    args: tuple,
+) -> tuple[NDArray, tuple]:
+    """Apply changes that happen at the same time.
+
+    Every change receives the same values from before the changes.
+    Their results are merged, and two changes that set the same entry
+    of ``y`` or of an array in ``args`` to different values raise
+    SimultaneousChangeError.
+    """
+    if len(changes) == 1:
+        return changes[0].change(t, y.copy(), _copy_args(args))
+
+    outs = [c.change(t, y.copy(), _copy_args(args)) for c in changes]
+    y_new = _merge_arrays(t, y, [o[0] for o in outs], events, "y")
+    args_new = []
+    for i, a in enumerate(args):
+        new = [o[1][i] for o in outs]
+        if isinstance(a, np.ndarray):
+            args_new.append(_merge_arrays(t, a, new, events, f"args[{i}]"))
+        else:
+            different = [(j, n) for j, n in enumerate(new) if n is not a]
+            if len({id(n) for _, n in different}) > 1:
+                raise SimultaneousChangeError(
+                    t, [events[j] for j, _ in different], f"args[{i}]"
+                )
+            args_new.append(different[0][1] if different else a)
+    return y_new, tuple(args_new)
+
+
+def _same_time_tolerance(t: float) -> float:
+    return 1024 * np.spacing(max(abs(t), 1.0))
+
+
 Events = Condition | Event | ChangeWhen | ChangeAt
 
 
@@ -117,6 +304,8 @@ def solve_ivp(
     events: Sequence[Events] = (),
     vectorized: bool = False,
     args: tuple = (),
+    after_changes: Change | None = None,
+    max_repeated_changes: int = 100,
     **options,
 ) -> OdeResult:
     """Solve an initial value problem for a system of ODEs.
@@ -129,9 +318,30 @@ def solve_ivp(
     - ChangeAt
     - ChangeWhen
     Otherwise, scipy.integrate.solve_ivp can be used.
+
+    Additional parameters:
+
+    after_changes
+        Called as ``after_changes(t, y, args) -> (y, args)`` after the
+        changes of one time have been applied, for example to recompute
+        quantities that depend on the new state.
+    max_repeated_changes
+        Maximum number of changes within a few floating point steps of each
+        other before raising EventLoopError.
+
+    ChangeWhen events that fire at the same time are all applied. Each one
+    receives the values from before the changes, and their results are merged.
+    After the changes, the integration restarts at the first time where the
+    conditions of the fired events are strictly past their crossing, so an
+    event does not fire again for the same crossing.
+
+    The result has two additional attributes: ``changes``, a list of
+    ChangeRecord, and ``segments``, a list of Segment with the ``args`` used
+    for each part of ``t``.
     """
     if t_eval is not None:
         t_eval = np.asarray(t_eval)
+    n_y = np.size(y0)
 
     if isinstance(method, str):
         method = METHODS[method]
@@ -176,6 +386,10 @@ def solve_ivp(
         remaining_events.append(e)
         remaining_position.append(i)
 
+    change_by_k: dict[int, ChangeWhen] = {}
+    for i, e in change_events:
+        change_by_k[remaining_position.index(i)] = e
+
     # t_span is split into multiple subspans:
     # [(t0, t_next_0), (t_next_0, t_next_1), ... (t_next_N, t_end)]
     # where t_next are given by the ChangeAt events
@@ -184,11 +398,26 @@ def solve_ivp(
     current_t_eval = t_eval
 
     results = []
+    segment_args: list[tuple] = []
+    changes: list[ChangeRecord] = []
+    repeat_t = -np.inf
+    repeat_count = 0
+
+    def check_repeated(t: float, fired: Sequence[int]):
+        nonlocal repeat_t, repeat_count
+        if t - repeat_t <= _same_time_tolerance(repeat_t):
+            repeat_count += 1
+        else:
+            repeat_t, repeat_count = t, 1
+        if repeat_count > max_repeated_changes:
+            raise EventLoopError(t, fired, repeat_count)
+
     while t0 < t_end:
         if t_eval is not None:
             # we have to restrict current_t_eval to the current t_span
             t_eval = t_eval[np.searchsorted(t_eval, t0) :]
             current_t_eval = t_eval[: np.searchsorted(t_eval, t_next, "right")]
+        segment_events = [_StartAwareEvent(e, t0) for e in remaining_events]
         r: OdeResult = _solve_ivp(
             fun,
             t_span=(t0, t_next),
@@ -196,12 +425,13 @@ def solve_ivp(
             method=ode_wrapper,  # type: ignore
             t_eval=current_t_eval,
             dense_output=dense_output,
-            events=remaining_events,
+            events=segment_events,
             vectorized=vectorized,
             args=args,
             **options,
         )
         results.append(r)
+        segment_args.append(args)
 
         match r.status:
             # Terminal event
@@ -210,23 +440,68 @@ def solve_ivp(
             case 1:
                 assert r.t_events is not None
                 assert r.y_events is not None
-                for i, e in change_events:
-                    if r.t_events[i].size == 1:
-                        t0 = r.t_events[i][0]
-                        y0 = r.y_events[i][:, 0].copy()
-                        y0, args = e.change(t0, y0, args)
-                        t0 = np.nextafter(t0, np.inf)
-                        break
-                else:
+                found = _handle_change_events(
+                    r,
+                    ode_wrapper.solver,
+                    segment_events,
+                    change_by_k,
+                    args,
+                )
+                if found is None:
                     break  # not a change event
+                t_stop, y_stop, t_after, y_after, fired = found
+                fired_positions = [remaining_position[k] for k in fired]
+                y_new, new_args = _apply_simultaneous(
+                    [change_by_k[k] for k in fired],
+                    fired_positions,
+                    t_after,
+                    y_after,
+                    args,
+                )
+                if after_changes is not None:
+                    y_new, new_args = after_changes(t_after, y_new, new_args)
+                y_new = np.asarray(y_new)
+                changes.append(
+                    ChangeRecord(
+                        t=t_stop,
+                        y=y_stop,
+                        t_after=t_after,
+                        y_after=y_new.copy(),
+                        args=args,
+                        args_after=new_args,
+                        events=tuple(fired_positions),
+                    )
+                )
+                check_repeated(t_after, fired_positions)
+                if any(change_by_k[k].terminal for k in fired):
+                    if t_eval is None:
+                        r.t = np.append(r.t, t_after)
+                        r.y = np.hstack([np.atleast_2d(r.y), y_new[:, None]])
+                    break
+                t0, y0, args = t_after, y_new, new_args
 
             # Reached end of t_span but not t_end, ie, a ChangeAt event
             # Apply change and continue
             case 0 if t_next < t_end:
                 t0 = ode_wrapper.solver.t
-                y0 = ode_wrapper.solver.y.copy()
-                y0, args = change_at_events.apply_changes(t0, y0, args)
-                t0 = np.nextafter(t0, np.inf)
+                y_stop = ode_wrapper.solver.y.copy()
+                old_args = args
+                y0, args, applied = change_at_events.apply_changes(t0, y_stop, args)
+                if after_changes is not None:
+                    y0, args = after_changes(t0, y0, args)
+                t_after = np.nextafter(t0, np.inf)
+                changes.append(
+                    ChangeRecord(
+                        t=t0,
+                        y=y_stop,
+                        t_after=t_after,
+                        y_after=np.asarray(y0).copy(),
+                        args=old_args,
+                        args_after=args,
+                        events=tuple(applied),
+                    )
+                )
+                t0 = t_after
                 t_next = min(change_at_events.next_time, t_end)
 
             # Reached end of t_span or error
@@ -242,13 +517,20 @@ def solve_ivp(
             object.__delattr__(e.condition, "_ode_wrapper")
 
     # Join results
-    result = _join_results(results)
+    lengths = [len(r.t) for r in results]
+    result = _join_results(results, n_y=n_y)
+    result.changes = changes
+    result.segments = []
+    start = 0
+    for n, a in zip(lengths, segment_args):
+        result.segments.append(Segment(start=start, stop=start + n, args=a))
+        start += n
     if result.t_events is not None and result.y_events is not None:
         t_events, y_events = [], []
         for _, t, y in heapq.merge(
             zip(remaining_position, result.t_events, result.y_events),
             (
-                (e.order, np.asarray(e.t_events), np.asarray(y_events))
+                (e.order, np.asarray(e.t_events), np.asarray(e.y_events))
                 for e in change_at_events.events
             ),
         ):
@@ -262,11 +544,13 @@ def solve_ivp(
     return result
 
 
-def _join_results(results: list[OdeResult], /) -> OdeResult:
+def _join_results(results: list[OdeResult], /, n_y: int) -> OdeResult:
     # Modify last to retain its message and success attributes.
     last = results[-1]
     last.t = np.concatenate([r.t for r in results])
-    last.y = np.concatenate([np.atleast_2d(r.y) for r in results], axis=-1)
+    last.y = np.concatenate(
+        [np.asarray(r.y).reshape(n_y, -1) for r in results], axis=-1
+    )
     last.nfev = sum(r.nfev for r in results)
     last.njev = sum(r.njev for r in results)
     last.nlu = sum(r.nlu for r in results)
@@ -290,14 +574,13 @@ def _join_results(results: list[OdeResult], /) -> OdeResult:
                     for r in results
                 ]
             )
+            # Each has shape (n_events, n_y), with n_events possibly 0.
             last.y_events[i] = np.concatenate(
                 [
-                    np.atleast_2d(
-                        r.y_events[i]  # type: ignore
-                    )
+                    np.asarray(r.y_events[i]).reshape(-1, n_y)  # type: ignore
                     for r in results
                 ],
-                axis=-1,
+                axis=0,
             )
 
     return last
@@ -336,12 +619,86 @@ class ChangeAtHandler:
         t0: float,
         y0: NDArray,
         args: tuple,
-    ) -> tuple[NDArray, tuple[Any]]:
-        item = self.events[0]
-        while self.next_time == t0:
-            item = heapq.heappushpop(self.events, item)
+    ) -> tuple[NDArray, tuple[Any], list[int]]:
+        applied = []
+        item = heapq.heappop(self.events)
+        while True:
             item.t_events.append(t0)
             item.y_events.append(y0)
+            applied.append(item.order)
             y0, args = item.event.change(t0, y0, args)
             item.next_time = next(item.times, np.inf)
-        return y0, args
+            if len(self.events) == 0 or self.next_time != t0:
+                heapq.heappush(self.events, item)
+                break
+            item = heapq.heappushpop(self.events, item)
+        return y0, args, applied
+
+
+def _handle_change_events(
+    r: OdeResult,
+    solver: OdeSolver,
+    events: Sequence[_StartAwareEvent],
+    change_by_k: dict[int, ChangeWhen],
+    args: tuple,
+):
+    """Find the change events that fire at the stop and where to restart.
+
+    Returns None if no change event fired. Otherwise returns
+    ``(t_stop, y_stop, t_after, y_after, fired)``, where ``t_after`` is the
+    first time after the stop at which every fired condition is strictly past
+    its crossing, ``y_after`` the state there, and ``fired`` the sorted
+    positions of the fired change events, including those whose root ties
+    with the stop but that scipy did not report.
+    """
+    assert r.t_events is not None
+    recorded = {k for k in change_by_k if r.t_events[k].size > 0}
+    if len(recorded) == 0:
+        return None
+
+    t_stop = max(te[-1] for te in r.t_events if te.size > 0)
+    sol = solver.dense_output()
+    t_old, t_step = sol.t_old, sol.t
+
+    def g(k: int, t: float) -> float:
+        return events[k](t, sol(t), *args)
+
+    candidates = find_active_events(
+        [g(k, t_old) for k in change_by_k],
+        [g(k, t_step) for k in change_by_k],
+        np.array([events[k].direction for k in change_by_k]),
+    )
+    candidates = {list(change_by_k)[c] for c in candidates} | recorded
+
+    roots = {}
+    for k in candidates:
+        if r.t_events[k].size > 0:
+            roots[k] = r.t_events[k][-1]
+        else:
+            roots[k] = solve_event_equation(
+                lambda t, y, e=events[k]: e(t, y, *args), sol, t_old, t_step
+            )
+
+    def post_time(k: int) -> float:
+        side = np.sign(g(k, t_step))
+        if side == 0:
+            side = -np.sign(g(k, t_old)) or np.sign(events[k].direction)
+        return _first_time_on_side(lambda t: g(k, t), roots[k], t_step, side)
+
+    fired = set(recorded)
+    while True:
+        t_after = max(post_time(k) for k in fired)
+        t_after = max(t_after, np.nextafter(t_stop, np.inf))
+        new = {k for k in candidates if roots[k] <= t_after} - fired
+        if not new:
+            break
+        fired |= new
+
+    y_stop = sol(t_stop)
+    for k in fired - recorded:
+        # Ties with the stop that scipy did not report.
+        r.t_events[k] = np.append(r.t_events[k], roots[k])
+        r.y_events[k] = np.vstack(
+            [np.asarray(r.y_events[k]).reshape(-1, len(y_stop)), sol(roots[k])]
+        )
+    return t_stop, y_stop, t_after, sol(t_after), sorted(fired)
