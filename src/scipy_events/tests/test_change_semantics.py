@@ -346,3 +346,105 @@ def test_sliding_mode_error_says_sliding():
             max_repeated_changes=20,
         )
     assert info.value.sliding
+
+
+METHODS = ["RK23", "RK45", "DOP853", "Radau", "BDF", "LSODA"]
+
+
+def wrap(t, y, args):
+    return y - 1, args
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("ulps", [-20, -5, -4, -3, -2, -1, 0, 1, 2])
+@pytest.mark.parametrize("t_end", [1.0, 60.0, 1e-13])
+def test_change_within_rounding_of_the_end(method, ulps, t_end):
+    t_change = t_end + ulps * np.spacing(t_end)
+    for t_eval in (None, [0.0, t_end]):
+        result = solve_ivp(
+            lambda t, y: np.ones_like(y) / t_end,
+            t_span=(0, t_end),
+            y0=[0.0],
+            method=method,
+            t_eval=t_eval,
+            events=[
+                ChangeWhen(condition=lambda t, y: (t - t_change) / t_end, change=wrap)
+            ],
+        )
+        assert result.status == 0
+        assert len(result.changes) == (0 if ulps > 0 else 1)
+        assert t_end in result.t
+        if t_eval is not None:
+            assert result.t.tolist() == t_eval
+        assert result.segments[-1].stop == len(result.t)
+        y_end = result.y[0, list(result.t).index(t_end)]
+        assert min(abs(y_end), abs(y_end - 1)) < 1e-6
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_state_crosses_at_the_end(method):
+    # The state and the interpolant can be on different sides of the threshold.
+    for t_end in (1, 3, 60):
+        for n in range(1, 61):
+            result = solve_ivp(
+                lambda t, y: np.array([n / t_end, -y[1]]),
+                t_span=(0, t_end),
+                y0=[0.0, 1.0],
+                method=method,
+                t_eval=[0, t_end],
+                rtol=1e-8,
+                atol=1e-9,
+                events=[
+                    ChangeWhen(
+                        condition=lambda t, y: y[0] - 1,
+                        change=lambda t, y, args: (y - [1, 0], args),
+                        direction=1,
+                    )
+                ],
+            )
+            assert result.status == 0
+            assert result.t.tolist() == [0, t_end]
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_t_eval_between_the_crossing_and_the_restart(terminal):
+    # The condition stays at zero for a while after t = 1, so the restart is later.
+    def condition(t, y):
+        return min(t - 1, 0) + max(t - 1 - 1e-9, 0)
+
+    def solve(t_eval):
+        return solve_ivp(
+            lambda t, y: np.zeros_like(y),
+            t_span=(0, 2),
+            y0=[5.0],
+            t_eval=t_eval,
+            events=[ChangeWhen(condition=condition, change=wrap, terminal=terminal)],
+        )
+
+    (change,) = solve(None).changes
+    a, b = change.t + (change.t_after - change.t) * np.array([0.25, 0.5])
+    assert change.t < a < b < change.t_after
+
+    result = solve([0.5, a, b, change.t_after, 2.0])
+    if terminal:
+        assert result.t.tolist() == [0.5, a, b, change.t_after]
+        assert result.y[0].tolist() == [5, 5, 5, 4]
+    else:
+        assert result.t.tolist() == [0.5, a, b, change.t_after, 2]
+        assert result.y[0].tolist() == [5, 5, 5, 4, 4]
+
+
+def test_change_with_the_largest_t_end():
+    # Its np.spacing overflows.
+    result = solve_ivp(
+        lambda t, y: -y,
+        t_span=(0, np.finfo(float).max),
+        y0=[2.0],
+        method="LSODA",
+        events=[
+            ChangeWhen(condition=lambda t, y: y[0] - 1, change=identity),
+            lambda t, y: y[0] - 0.5,
+        ],
+    )
+    assert result.status == 0
+    np.testing.assert_allclose(result.t_events[1], [np.log(4)], rtol=1e-2)

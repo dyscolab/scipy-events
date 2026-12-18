@@ -1,14 +1,17 @@
 import heapq
 import itertools
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Literal, Sequence, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy.integrate import DenseOutput
 from scipy.integrate import solve_ivp as _solve_ivp
 from scipy.integrate._ivp.ivp import (
     BDF,
     LSODA,
+    MESSAGES,
     METHODS,
     OdeSolution,
     find_active_events,
@@ -50,6 +53,48 @@ class _BDFWrapper:
     @property
     def f(self) -> NDArray:
         return self.solver.fun(self.solver.t, self.solver.y)
+
+
+class _LinearDenseOutput(DenseOutput):
+    def __init__(self, t_old: float, t: float, y_old: NDArray, f: NDArray):
+        super().__init__(t_old, t)
+        self.y_old = y_old
+        self.f = f
+
+    def _call_impl(self, t):
+        if np.ndim(t) == 0:
+            return self.y_old + self.f * (t - self.t_old)
+        return self.y_old[:, None] + self.f[:, None] * (t - self.t_old)
+
+
+class _ShortSpanSolver(_OdeSolver):
+    """One Euler step, for spans of a few floating point steps (see _is_short_span)."""
+
+    def __init__(
+        self,
+        fun,
+        t0,
+        y0,
+        t_bound,
+        vectorized=False,
+        rtol: ArrayLike = 1e-3,
+        atol: ArrayLike = 1e-6,
+        **options,
+    ):
+        super().__init__(fun, t0, y0, t_bound, vectorized, support_complex=True)
+        self.rtol = rtol
+        self.atol = atol
+        self.f = self.fun(self.t, self.y)
+
+    def _step_impl(self):
+        self._sol = _LinearDenseOutput(self.t, self.t_bound, self.y, self.f)
+        self.t = self.t_bound
+        self.y = self._sol(self.t)
+        self.f = self.fun(self.t, self.y)
+        return True, None
+
+    def _dense_output_impl(self):
+        return self._sol
 
 
 _wrappers = {
@@ -225,11 +270,20 @@ class _StartAwareEvent:
     For events with a direction, the value at ``t_start`` is reported as a tiny
     number on the side the event crosses to, so only a later genuine crossing
     triggers it.
+
+    The values at both ends of the last step are kept. They are found with the
+    state of the solver, while the root search uses its interpolant, which can
+    differ by rounding. If the condition is within rounding of zero there, the
+    root search would not see the sign change that started it.
     """
 
     event: Event
     t_start: float
     rearm: _Rearm | None = None
+    ode_wrapper: _OdeWrapper | None = None
+    step_ends: deque[tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=2)
+    )
 
     @property
     def terminal(self):
@@ -240,6 +294,15 @@ class _StartAwareEvent:
         return self.event.direction
 
     def __call__(self, t, y, /, *args):
+        for t_end, g in self.step_ends:
+            if t == t_end:
+                return g
+        g = self._evaluate(t, y, *args)
+        if self.ode_wrapper is not None and t == self.ode_wrapper.solver.t:
+            self.step_ends.append((t, g))
+        return g
+
+    def _evaluate(self, t, y, /, *args):
         g = self.event(t, y, *args)
         if self.rearm is not None:
             return self.rearm(t, g)
@@ -352,6 +415,15 @@ def _same_time_tolerance(t: float) -> float:
     return 1024 * np.spacing(max(abs(t), 1.0))
 
 
+def _is_short_span(t0: float, t1: float) -> bool:
+    """Whether the span has so few floating point steps that solvers can fail.
+
+    LSODA rejects spans shorter than 2 eps relative to the time.
+    """
+    # Not np.spacing, which overflows for the largest float, a valid t_end.
+    return abs(t1 - t0) <= 16 * np.finfo(float).eps * max(abs(t0), abs(t1))
+
+
 Events = Condition | Event | ChangeWhen | ChangeAt
 
 
@@ -397,7 +469,8 @@ def solve_ivp(
     receives the values from before the changes, and their results are merged.
     After the changes, the integration restarts at the first time where the
     conditions of the fired events are strictly past their crossing, so an
-    event does not fire again for the same crossing.
+    event does not fire again for the same crossing. Points of ``t_eval`` between
+    the crossing and the restart have the values from before the changes.
 
     The result has two additional attributes: ``changes``, a list of
     ChangeRecord, and ``segments``, a list of Segment with the ``args`` used
@@ -479,6 +552,9 @@ def solve_ivp(
     rearms: dict[int, _Rearm] = {}
     bounces: dict[int, int] = {}  # firings in a row as soon as an event re-armed
 
+    # Time, state and args after the last change, if nothing was integrated after it.
+    last_point: tuple[float, NDArray, tuple] | None = None
+
     while t0 < t_end:
         if t_eval is not None:
             # we have to restrict current_t_eval to the current t_span
@@ -486,9 +562,12 @@ def solve_ivp(
             current_t_eval = t_eval[: np.searchsorted(t_eval, t_next, "right")]
         rearms = {k: r for k, r in rearms.items() if r.armed_at == np.inf}
         segment_events = [
-            _StartAwareEvent(e, t0, rearms.get(k))
+            _StartAwareEvent(e, t0, rearms.get(k), ode_wrapper)
             for k, e in enumerate(remaining_events)
         ]
+        # After a change within rounding of the end, there is almost nothing left.
+        short = len(changes) > 0 and _is_short_span(t0, t_next)
+        ode_wrapper.solver_cls = _ShortSpanSolver if short else method  # type: ignore
         r: OdeResult = _solve_ivp(
             fun,
             t_span=(t0, t_next),
@@ -532,6 +611,17 @@ def solve_ivp(
                 if after_changes is not None:
                     y_new, new_args = after_changes(t_after, y_new, new_args)
                 y_new = np.asarray(y_new)
+                if t_eval is not None:
+                    # The next segment starts at t_after.
+                    start, stop = (
+                        np.searchsorted(t_eval, t_stop, "right"),
+                        np.searchsorted(t_eval, t_after, "left"),
+                    )
+                    if start < stop:
+                        skipped = t_eval[start:stop]
+                        y_skipped = ode_wrapper.solver.dense_output()(skipped)
+                        r.t = np.append(r.t, skipped)
+                        r.y = np.hstack([np.reshape(r.y, (n_y, -1)), y_skipped])
                 changes.append(
                     ChangeRecord(
                         t=t_stop,
@@ -569,11 +659,11 @@ def solve_ivp(
                     else:
                         rearms.pop(k, None)
                 if any(change_by_k[k].terminal for k in fired):
-                    if t_eval is None:
-                        r.t = np.append(r.t, t_after)
-                        r.y = np.hstack([np.atleast_2d(r.y), y_new[:, None]])
+                    last_point = t_after, y_new, new_args
                     break
                 t0, y0, args = t_after, y_new, new_args
+                if t0 == t_end:
+                    last_point = t0, y0, args
 
             # Reached end of t_span but not t_end, ie, a ChangeAt event
             # Apply change and continue
@@ -605,6 +695,11 @@ def solve_ivp(
 
             case _:
                 raise ValueError("unknown status: {r.status}")
+    else:
+        if len(results) > 0:
+            # The last change was at the end: the events did not stop the integration.
+            r = results[-1]
+            r.status, r.message, r.success = 0, MESSAGES[0], True
 
     # Remove the solver instance from WithSolver events
     for e in remaining_events:
@@ -620,6 +715,12 @@ def solve_ivp(
     for n, a in zip(lengths, segment_args):
         result.segments.append(Segment(start=start, stop=start + n, args=a))
         start += n
+    if last_point is not None:
+        t, y, args = last_point
+        if t_eval is None or t in t_eval:
+            result.t = np.append(result.t, t)
+            result.y = np.hstack([result.y, y[:, None]])
+            result.segments.append(Segment(start=start, stop=start + 1, args=args))
     if result.t_events is not None and result.y_events is not None:
         t_events, y_events = [], []
         for _, t, y in heapq.merge(

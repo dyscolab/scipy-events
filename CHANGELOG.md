@@ -32,6 +32,16 @@
   firings in a row, instead of chattering along the threshold.
 - `y_events` of events in several segments are joined along the first axis.
 - `y_events` of `ChangeAt` events are reported when other events are present.
+- A `ChangeWhen` event within rounding of the end of `t_span` no longer fails with LSODA,
+  which rejects spans of a few floating point steps. They are integrated with one Euler step.
+  If the integration restarts exactly at the end, the result has that point, and
+  its `status` is 0.
+- An event whose condition is within rounding of zero at the end of a solver step no longer
+  raises `ValueError: f(a) and f(b) must have different signs`.
+- Points of `t_eval` between the crossing of a `ChangeWhen` event and the time where the
+  integration restarts are no longer dropped. They have the values from before the change.
+- The point added after a terminal change is in its own segment, with the `args` from after
+  the change.
 
 ## 0.4.4 - 2025-01-31
 
