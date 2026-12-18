@@ -448,3 +448,143 @@ def test_change_with_the_largest_t_end():
     )
     assert result.status == 0
     np.testing.assert_allclose(result.t_events[1], [np.log(4)], rtol=1e-2)
+
+
+def solve_with_shared_condition(shared, rhs, members, *, y0, g, **kwargs):
+    """Events on the same g, as one condition object or as one object for each."""
+    calls = [0]
+
+    def make_condition():
+        def condition(t, y, p):
+            calls[0] += 1
+            return g(t, y)
+
+        return condition
+
+    condition = make_condition()
+    result = solve_ivp(
+        rhs,
+        y0=y0,
+        args=(np.zeros(len(members)),),
+        events=[
+            ChangeWhen(condition=condition if shared else make_condition(), **m)
+            for m in members
+        ],
+        **kwargs,
+    )
+    return result, calls[0]
+
+
+def count(i, dy=0.0):
+    """Count the firings of event i in the parameters, and move the state."""
+
+    def change(t, y, args):
+        (p,) = args
+        p[i] += 1
+        return y + dy, (p,)
+
+    return change
+
+
+MEMBERS = {
+    "same direction": [(1, 0), (1, 0)],
+    "opposite directions": [(1, 0), (-1, 0)],
+    "mode and events": [(0, -1), (1, 0), (-1, 0)],
+    "modes with different zero sides": [(0, -1), (0, 1), (1, 0)],
+    "only rising": [(1, -1), (1, 0)],
+}
+
+
+@pytest.mark.parametrize("members", MEMBERS.values(), ids=MEMBERS)
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize(
+    "y0, rhs",
+    [
+        pytest.param(0.0, lambda t, y, p: [np.cos(t)], id="oscillates"),
+        # Exactly at the threshold, and leaves it to one side.
+        pytest.param(0.5, lambda t, y, p: [1.0], id="leaves up"),
+        pytest.param(0.5, lambda t, y, p: [-1.0], id="leaves down"),
+        # At the threshold until t = 1. The first change restarts the solver there.
+        pytest.param(0.5, lambda t, y, p: [max(t - 1, 0)], id="rests, then up"),
+        pytest.param(0.5, lambda t, y, p: [-max(t - 1, 0)], id="rests, then down"),
+    ],
+)
+def test_shared_condition_gives_the_same_result(members, method, y0, rhs):
+    (shared, n_shared), (separate, n_separate) = (
+        solve_with_shared_condition(
+            s,
+            rhs,
+            [
+                dict(change=count(i), direction=d, zero_side=z)
+                for i, (d, z) in enumerate(members)
+            ],
+            y0=[y0],
+            g=lambda t, y: y[0] - 0.5,
+            t_span=(0, 10),
+            method=method,
+            rtol=1e-8,
+            atol=1e-10,
+        )
+        for s in (True, False)
+    )
+    np.testing.assert_array_equal(shared.t, separate.t)
+    np.testing.assert_array_equal(shared.y, separate.y)
+    for a, b in zip(shared.t_events, separate.t_events, strict=True):
+        np.testing.assert_array_equal(a, b)
+    for a, b in zip(shared.y_events, separate.y_events, strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert [c.events for c in shared.changes] == [c.events for c in separate.changes]
+    np.testing.assert_array_equal(
+        shared.segments[-1].args[0], separate.segments[-1].args[0]
+    )
+    assert n_shared < n_separate
+
+
+def test_shared_condition_with_changes_that_return_to_the_threshold():
+    # Each event moves the state back by 1, exactly to the threshold of the other.
+    for shared in (True, False):
+        result, _ = solve_with_shared_condition(
+            shared,
+            lambda t, y, p: np.ones_like(y),
+            [
+                dict(change=count(0, dy=-1.0), direction=1),
+                dict(change=count(1), direction=-1),
+            ],
+            y0=[0.0],
+            g=lambda t, y: y[0] - 1,
+            t_span=(0, 3.5),
+        )
+        np.testing.assert_allclose(result.t_events[0], [1, 2, 3])
+        assert result.t_events[1].size == 0
+
+
+def test_shared_condition_does_not_stop_for_other_directions():
+    result, _ = solve_with_shared_condition(
+        True,
+        lambda t, y, p: [np.cos(t)],
+        [dict(change=count(0), direction=1), dict(change=count(1), direction=1)],
+        y0=[0.0],
+        g=lambda t, y: y[0] - 0.5,
+        t_span=(0, 6),
+        rtol=1e-8,
+    )
+    # It falls through 0.5 at t = 5 pi / 6, without a restart.
+    np.testing.assert_allclose([c.t for c in result.changes], [np.pi / 6], rtol=1e-5)
+    assert result.changes[0].events == (0, 1)
+
+
+def test_shared_condition_with_an_event_at_the_same_time():
+    # The event on time fires in the same step as the two that share a condition.
+    result = solve_ivp(
+        lambda t, y, p: np.ones_like(y),
+        t_span=(0, 3),
+        y0=[0.0],
+        args=(np.zeros(3),),
+        events=[
+            ChangeWhen(condition=(g := lambda t, y, p: y[0] - 1), change=count(0)),
+            ChangeWhen(condition=lambda t, y, p: t - 1, change=count(1)),
+            ChangeWhen(condition=g, change=count(2), direction=1),
+        ],
+    )
+    np.testing.assert_array_equal(result.segments[-1].args[0], [1, 1, 1])
+    assert [t.size for t in result.t_events] == [1, 1, 1]

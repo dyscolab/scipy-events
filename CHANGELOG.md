@@ -11,6 +11,11 @@
   of `t`.
 - `EventLoopError` is raised when more than `max_repeated_changes` (default 100)
   changes happen at practically the same time, instead of hanging.
+- `ChangeWhen` events with the same `condition` object are solved together. The condition is
+  evaluated, and its root searched, once for all of them. Each one still fires only in its
+  own `direction`.
+- `ChangeWhen(zero_side=...)` sets the side that a condition of exactly 0 belongs to, so a
+  condition that stays at 0 is not a crossing.
 
 ### Fixed
 

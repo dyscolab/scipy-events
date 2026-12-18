@@ -1,7 +1,7 @@
 import heapq
 import itertools
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Literal, Sequence, cast
 
 import numpy as np
@@ -281,6 +281,7 @@ class _StartAwareEvent:
     t_start: float
     rearm: _Rearm | None = None
     ode_wrapper: _OdeWrapper | None = None
+    zero_side: float = 0.0
     step_ends: deque[tuple[float, float]] = field(
         default_factory=lambda: deque(maxlen=2)
     )
@@ -304,11 +305,105 @@ class _StartAwareEvent:
 
     def _evaluate(self, t, y, /, *args):
         g = self.event(t, y, *args)
+        if g == 0 and self.zero_side != 0:
+            g = np.copysign(np.finfo(float).tiny, self.zero_side)
         if self.rearm is not None:
             return self.rearm(t, g)
         if t == self.t_start and g == 0 and self.direction != 0:
             return np.copysign(np.finfo(float).tiny, self.direction)
         return g
+
+
+class _SharedCondition:
+    """Evaluate a condition once at each time, for all the events that use it.
+
+    Valid for a single segment, where the state is a function of time.
+    """
+
+    def __init__(self, condition: Condition):
+        self.condition = condition
+        self.values: dict[float, float] = {}
+
+    def __call__(self, t, y, /, *args):
+        try:
+            return self.values[t]
+        except KeyError:
+            g = self.values[t] = self.condition(t, y, *args)
+            return g
+
+
+def _crosses(g_old: float, g_new: float, direction: float) -> bool:
+    """As scipy's find_active_events, for one event."""
+    up = g_old <= 0 <= g_new
+    down = g_old >= 0 >= g_new
+    return (up and direction >= 0) or (down and direction <= 0)
+
+
+class _MergedEvent:
+    """The only event scipy sees for several change events with the same condition.
+
+    The values of the members differ only when the condition is at zero or within
+    rounding of it, and they can have different directions. So each member decides
+    whether it crossed in the last step. If any did, this event changes sign at the
+    end of the step, and then takes the values of that member, for the root search.
+    """
+
+    terminal = True
+    direction = 0.0
+
+    def __init__(self, members: dict[int, _StartAwareEvent], shared: _SharedCondition):
+        self.members = members
+        self.shared = shared
+        self.previous: dict[int, float] | None = None
+        self.lead: int | None = None
+        self.crossed: list[int] = []
+        "Members that cross at the root of the lead."
+
+    def __call__(self, t, y, /, *args):
+        if self.lead is not None:
+            return self.members[self.lead](t, y, *args)
+
+        # The start of the segment or the end of a step.
+        values = {k: e(t, y, *args) for k, e in self.members.items()}
+        previous, self.previous = self.previous, values
+        if previous is not None:
+            active = [
+                k
+                for k, e in self.members.items()
+                if _crosses(previous[k], values[k], e.direction)
+            ]
+            if active:
+                # A member waiting to re-arm crosses away from zero, so later.
+                waiting = {
+                    k: 0.0 if (r := self.members[k].rearm) is None else r.tol
+                    for k in active
+                }
+                self.lead = min(active, key=waiting.__getitem__)
+                self.crossed = [
+                    k
+                    for k in active
+                    if k == self.lead
+                    or self.members[k].rearm is self.members[self.lead].rearm
+                ]
+                return -1.0
+        # Only the last step is needed.
+        self.shared.values = {t: self.shared.values[t]}
+        return 1.0
+
+
+def _split_merged_events(
+    r: OdeResult, scipy_events: Sequence[Any], n_events: int, n_y: int
+):
+    """Replace the results of each merged event by those of its members."""
+    assert r.t_events is not None and r.y_events is not None
+    t_events = [np.empty(0)] * n_events
+    y_events = [np.empty((0, n_y))] * n_events
+    for (k, event), t, y in zip(scipy_events, r.t_events, r.y_events):
+        for i in [k] if k is not None else event.crossed if t.size > 0 else []:
+            t_events[i] = t.copy()
+            y_events[i] = y.copy()
+    r.t_events = t_events
+    r.y_events = y_events
 
 
 def _first_time_on_side(
@@ -465,6 +560,9 @@ def solve_ivp(
         Maximum number of changes within a few floating point steps of each
         other before raising EventLoopError.
 
+    ChangeWhen events with the same condition object are passed to scipy as one
+    event, which stops the integration only when one of them fires.
+
     ChangeWhen events that fire at the same time are all applied. Each one
     receives the values from before the changes, and their results are merged.
     After the changes, the integration restarts at the first time where the
@@ -527,6 +625,13 @@ def solve_ivp(
     for i, e in change_events:
         change_by_k[remaining_position.index(i)] = e
 
+    # Change events with the same condition are passed to scipy as one event.
+    by_condition: dict[int, list[int]] = {}
+    for k, e in change_by_k.items():
+        by_condition.setdefault(id(e.condition), []).append(k)
+    merged = [ks for ks in by_condition.values() if len(ks) > 1]
+    in_merged = {k for ks in merged for k in ks}
+
     # t_span is split into multiple subspans:
     # [(t0, t_next_0), (t_next_0, t_next_1), ... (t_next_N, t_end)]
     # where t_next are given by the ChangeAt events
@@ -562,9 +667,28 @@ def solve_ivp(
             current_t_eval = t_eval[: np.searchsorted(t_eval, t_next, "right")]
         rearms = {k: r for k, r in rearms.items() if r.armed_at == np.inf}
         segment_events = [
-            _StartAwareEvent(e, t0, rearms.get(k), ode_wrapper)
+            _StartAwareEvent(
+                e,
+                t0,
+                rearms.get(k),
+                ode_wrapper,
+                change_by_k[k].zero_side if k in change_by_k else 0.0,
+            )
             for k, e in enumerate(remaining_events)
         ]
+        # Pairs of position and event, with position None for merged events.
+        scipy_events: list[tuple[int | None, Any]] = [
+            (k, e) for k, e in enumerate(segment_events) if k not in in_merged
+        ]
+        for ks in merged:
+            shared = _SharedCondition(remaining_events[ks[0]].condition)
+            for k in ks:
+                segment_events[k] = replace(
+                    segment_events[k],
+                    event=replace(remaining_events[k], condition=shared),
+                )
+            members = {k: segment_events[k] for k in ks}
+            scipy_events.append((None, _MergedEvent(members, shared)))
         # After a change within rounding of the end, there is almost nothing left.
         short = len(changes) > 0 and _is_short_span(t0, t_next)
         ode_wrapper.solver_cls = _ShortSpanSolver if short else method  # type: ignore
@@ -575,11 +699,12 @@ def solve_ivp(
             method=ode_wrapper,  # type: ignore
             t_eval=current_t_eval,
             dense_output=dense_output,
-            events=segment_events,
+            events=[e for _, e in scipy_events],
             vectorized=vectorized,
             args=args,
             **options,
         )
+        _split_merged_events(r, scipy_events, len(remaining_events), n_y)
         results.append(r)
         segment_args.append(args)
 
