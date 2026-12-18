@@ -655,6 +655,20 @@ def solve_ivp(
             raise EventLoopError(t, fired, repeat_count)
 
     rearms: dict[int, _Rearm] = {}
+
+    def follow_sides(t: float, y: NDArray, args: tuple):
+        """Set the side of waiting conditions that have one at 0 after a change.
+
+        These track the state, so ``after_changes`` can have used the side that the
+        change moved them to. Events without a zero_side keep the side they crossed
+        to, so a change that resets them to their threshold does not fire them again.
+        """
+        for k, rearm in rearms.items():
+            e = change_by_k[k]
+            if e.zero_side != 0:
+                side = np.sign(e.condition(t, y, *args)) or e.zero_side
+                rearm.side = float(np.sign(side))
+
     bounces: dict[int, int] = {}  # firings in a row as soon as an event re-armed
 
     # Time, state and args after the last change, if nothing was integrated after it.
@@ -665,7 +679,11 @@ def solve_ivp(
             # we have to restrict current_t_eval to the current t_span
             t_eval = t_eval[np.searchsorted(t_eval, t0) :]
             current_t_eval = t_eval[: np.searchsorted(t_eval, t_next, "right")]
-        rearms = {k: r for k, r in rearms.items() if r.armed_at == np.inf}
+        # An event can stop the solver before the end of its step. The conditions that
+        # re-armed only at the end of that step are still waiting.
+        rearms = {
+            k: replace(r, armed_at=np.inf) for k, r in rearms.items() if r.armed_at > t0
+        }
         segment_events = [
             _StartAwareEvent(
                 e,
@@ -783,6 +801,7 @@ def solve_ivp(
                         rearms[k] = _Rearm(sides[k], tol, t_after, ode_wrapper)
                     else:
                         rearms.pop(k, None)
+                follow_sides(t_after, y_new, new_args)
                 if any(change_by_k[k].terminal for k in fired):
                     last_point = t_after, y_new, new_args
                     break
@@ -800,6 +819,7 @@ def solve_ivp(
                 if after_changes is not None:
                     y0, args = after_changes(t0, y0, args)
                 t_after = np.nextafter(t0, np.inf)
+                follow_sides(t_after, y0, args)
                 changes.append(
                     ChangeRecord(
                         t=t0,

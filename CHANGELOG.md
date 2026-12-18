@@ -47,6 +47,12 @@
   integration restarts are no longer dropped. They have the values from before the change.
 - The point added after a terminal change is in its own segment, with the `args` from after
   the change.
+- A `ChangeWhen` event with a `zero_side` no longer misses a crossing after a change moves
+  its condition back to zero, or slightly past it. While it waits to fire again, it is on
+  the side where the change left it, not on the side it crossed to.
+- An event that waits to fire again keeps waiting if another event stops the solver before
+  the end of the step where it would have been re-armed. A sliding mode with another event
+  on the same threshold now raises `EventLoopError`, instead of chattering without end.
 
 ## 0.4.4 - 2025-01-31
 
